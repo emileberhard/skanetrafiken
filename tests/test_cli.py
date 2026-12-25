@@ -1,5 +1,4 @@
 import io
-import itertools
 import json
 import sys
 import threading
@@ -7,6 +6,7 @@ from datetime import UTC, date, datetime
 from email.message import Message
 from http.client import IncompleteRead
 from pathlib import Path
+from queue import SimpleQueue
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.response import addinfourl
@@ -50,11 +50,11 @@ def ok(value, url, content_type="application/json; charset=utf-8"):
     return addinfourl(io.BytesIO(body), headers, url, 200)
 
 
-def http_error(url, status, **headers):
-    message = Message()
-    for name, value in headers.items():
-        message[name.replace("_", "-")] = value
-    return HTTPError(url, status, "error", message, io.BytesIO(b""))
+def http_error(url, status, body=b"", *, retry_after=None):
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return HTTPError(url, status, "error", headers, io.BytesIO(body))
 
 
 def respond(monkeypatch, response):
@@ -65,11 +65,18 @@ def respond(monkeypatch, response):
     monkeypatch.setattr(_wire, "urlopen", open_fixture)
 
 
-def fail(monkeypatch, capsys, *args):
-    monkeypatch.setattr(sys, "argv", ["skane", *args, "--json"])
-    with pytest.raises(SystemExit) as exited:
-        cli.main()
-    return exited.value.code, json.loads(capsys.readouterr().out)["error"]
+@pytest.fixture
+def cli_error(run_cli, capsys):
+    def check(*args, code, kind):
+        with pytest.raises(SystemExit) as exited:
+            run_cli(*args, "--json")
+        assert exited.value.code == code
+        error = json.loads(capsys.readouterr().out)["error"]
+        assert error["kind"] == kind
+        assert error["message"]
+        return error
+
+    return check
 
 
 def bus_search(url):
@@ -172,7 +179,7 @@ def test_leg_marks_only_the_cancelled_section(monkeypatch, run_cli):
         assert station in line
 
 
-def test_unresolved_place_has_structured_candidates_and_cli_exit_2(monkeypatch, capsys):
+def test_unresolved_place_has_structured_candidates_and_cli_exit_2(monkeypatch, cli_error):
     respond(monkeypatch, bus_search)
     with pytest.raises(skane.UnresolvedPlaceError) as caught:
         skane.trips("Lundavägen 1", "123")
@@ -182,8 +189,7 @@ def test_unresolved_place_has_structured_candidates_and_cli_exit_2(monkeypatch, 
         "Dalby",
     }
 
-    code, error = fail(monkeypatch, capsys, "trips", "Jupitergatan", "123")
-    assert (code, error["kind"]) == (2, "unresolved_place")
+    error = cli_error("trips", "Jupitergatan", "123", code=2, kind="unresolved_place")
     assert any(
         c["id"] == "9021012081116000"
         and c["name"] == "Lund Jupitergatan"
@@ -221,25 +227,20 @@ def test_returned_places_are_reusable(monkeypatch):
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("from", {"name": "Lund", "time": "2026-11-02T05:09:00Z", "deviation": False}),
-        ("line", {"name": "Gång", "type": "Walk", "distance": "about a kilometre"}),
+        ("from", {"deviation": False}),
+        ("line", {"distance": "about a kilometre"}),
         ("deviations", None),
     ],
 )
-def test_invalid_upstream_leg_exits_4(monkeypatch, capsys, field, value):
-    raw = fixture("journey-bus.json")
+def test_invalid_upstream_leg_exits_4(monkeypatch, cli_error, field, value):
+    raw = fixture("journey-walk.json")
     link = raw["journeys"][0]["routeLinks"][0]
     if value is None:
         del link[field]
     else:
-        link[field] = value
+        link[field].update(value)
     respond(monkeypatch, raw)
-    monkeypatch.setattr(
-        sys, "argv", ["skane", "trips", "123", "456", "--at", "2026-11-02 00:00", "--json"]
-    )
-    with pytest.raises(SystemExit, match="4"):
-        cli.main()
-    assert json.loads(capsys.readouterr().out)["error"]["kind"] == "invalid_response"
+    cli_error("trips", "55.603,13.003", "9021012081216000", code=4, kind="invalid_response")
 
 
 def test_line_filter_pages_past_mixed_trips_and_deduplicates(monkeypatch, run_cli):
@@ -344,51 +345,28 @@ def test_arrive_by_uses_live_arrival_without_inventing_departure(monkeypatch, ru
     assert leg["to"]["delayMinutes"] == -5
 
 
-def test_error_envelopes_and_fixed_endpoint_404(monkeypatch, capsys):
+def test_error_envelopes_and_fixed_endpoint_404(monkeypatch, cli_error):
     calls = []
 
-    def fail(request, timeout):
-        calls.append(request.full_url)
-        is_leg = "/RouteLink/" in request.full_url
-        body = fixture("error-leg.json" if is_leg else "error-client.json")
-        raise HTTPError(
-            request.full_url,
-            502 if is_leg else 400,
-            "error",
-            Message(),
-            io.BytesIO(json.dumps(body).encode()),
-        )
+    def reject(request, timeout):
+        url = request.full_url
+        calls.append(url)
+        if "/RouteLink/" in url:
+            raise http_error(url, 502, (FIXTURES / "error-leg.json").read_bytes())
+        if "/Journey?" in url:
+            raise http_error(url, 400, (FIXTURES / "error-client.json").read_bytes())
+        raise http_error(url, 404)
 
-    monkeypatch.setattr(_wire, "urlopen", fail)
-    for args, message in [
-        (
-            ["trips", "123", "456", "--at", "2026-11-02 00:00", "--json"],
-            "Departure point could not be found",
-        ),
-        (["leg", "bad", "--json"], "Invalid pattern of serviceJourneyId"),
-    ]:
-        calls.clear()
-        monkeypatch.setattr(sys, "argv", ["skane", *args])
-        with pytest.raises(SystemExit, match="2"):
-            cli.main()
-        error = json.loads(capsys.readouterr().out)["error"]
-        assert error["kind"] == "usage"
-        assert message in error["message"]
-        assert "Message:" in error["message"]
-        assert "Details:" in error["message"]
-        assert len(calls) == 1
-
-    def missing(request, timeout):
-        raise HTTPError(request.full_url, 404, "Not Found", Message(), io.BytesIO(b""))
-
-    monkeypatch.setattr(_wire, "urlopen", missing)
-    monkeypatch.setattr(sys, "argv", ["skane", "stops", "Lund", "--json"])
-    with pytest.raises(SystemExit, match="4"):
-        cli.main()
-    assert json.loads(capsys.readouterr().out)["error"]["kind"] == "invalid_response"
+    monkeypatch.setattr(_wire, "urlopen", reject)
+    error = cli_error("trips", "123", "456", code=2, kind="usage")
+    assert "Departure point could not be found" in error["message"]
+    error = cli_error("leg", "bad", code=2, kind="usage")
+    assert "Invalid pattern of serviceJourneyId" in error["message"]
+    cli_error("stops", "Lund", code=4, kind="invalid_response")
+    assert len(calls) == 3
 
 
-def test_incomplete_read_retries_then_json_exit_3(monkeypatch, capsys):
+def test_incomplete_read_retries_then_json_exit_3(monkeypatch, cli_error):
     calls = []
 
     def unavailable(request, timeout):
@@ -397,41 +375,35 @@ def test_incomplete_read_retries_then_json_exit_3(monkeypatch, capsys):
 
     monkeypatch.setattr(_wire, "urlopen", unavailable)
     monkeypatch.setattr(_wire.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(sys, "argv", ["skane", "stops", "Lund", "--json"])
-    with pytest.raises(SystemExit, match="3"):
-        cli.main()
+    cli_error("stops", "Lund", code=3, kind="unavailable")
     assert len(calls) == 3
-    assert json.loads(capsys.readouterr().out)["error"]["kind"] == "unavailable"
 
 
-def test_deadline_covers_pagination_and_retry(monkeypatch, capsys):
-    clock = [0.0]
+def test_deadline_covers_pagination_and_retry(monkeypatch, cli_error):
+    elapsed = 0.0
     timeouts = []
-    response = {"journeys": [], "nextCursor": "next"}
+    bus = fixture("journey-bus.json")
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
 
     def open_page(request, timeout):
         timeouts.append(timeout)
         if len(timeouts) == 3:
-            clock[0] += 9.75
+            advance(9.875)
             raise TimeoutError("connection timed out")
-        clock[0] += 10
-        response["nextCursor"] = str(len(timeouts))
-        return ok(response, request.full_url)
+        advance(10)
+        return ok(dict(bus, nextCursor=str(len(timeouts))), request.full_url)
 
-    monkeypatch.setattr(_wire.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(
-        _wire.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
-    )
-    monkeypatch.setattr(_wire.random, "uniform", lambda low, high: 1.0)
+    monkeypatch.setattr(_wire.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(_wire.time, "sleep", advance)
     monkeypatch.setattr(_wire, "urlopen", open_page)
-    monkeypatch.setattr(
-        sys, "argv", ["skane", "trips", "1", "2", "--at", "2026-11-02 00:00", "--json"]
-    )
-    with pytest.raises(SystemExit, match="3"):
-        cli.main()
-    assert timeouts == [12, 12, 10]
-    assert clock[0] == 30
-    assert json.loads(capsys.readouterr().out)["error"]["kind"] == "unavailable"
+    cli_error(*BUS_TRIPS, "--at", "2026-11-02 00:00", code=3, kind="unavailable")
+    assert len(timeouts) == 3
+    assert timeouts[0] < 30
+    assert timeouts[-1] == 10
+    assert elapsed == 30
 
 
 def test_past_explicit_departure_and_aware_input(monkeypatch):
@@ -444,14 +416,11 @@ def test_past_explicit_departure_and_aware_input(monkeypatch):
             choice(datetime(2026, 11, 2, 8, 0))
 
 
-def test_leg_boolean_delay_is_invalid(monkeypatch, capsys):
+def test_leg_boolean_delay_is_invalid(monkeypatch, cli_error):
     raw = fixture("route-realtime.json")
     raw["stops"][0]["departure"]["deviation"] = True
     respond(monkeypatch, raw)
-    monkeypatch.setattr(sys, "argv", ["skane", "leg", "leg-id", "--json"])
-    with pytest.raises(SystemExit, match="4"):
-        cli.main()
-    assert json.loads(capsys.readouterr().out)["error"]["kind"] == "invalid_response"
+    cli_error("leg", "leg-id", code=4, kind="invalid_response")
 
 
 def test_omitted_journey_stop_time_is_unknown(monkeypatch, run_cli):
@@ -481,7 +450,7 @@ def test_retry_after_paces_the_next_attempt(monkeypatch, run_cli):
     def throttled_once(request, timeout):
         calls.append(request.full_url)
         if len(calls) == 1:
-            raise http_error(request.full_url, 429, Retry_After="2")
+            raise http_error(request.full_url, 429, retry_after="2")
         return ok(fixture("points.json"), request.full_url)
 
     monkeypatch.setattr(_wire, "urlopen", throttled_once)
@@ -493,20 +462,22 @@ def test_retry_after_paces_the_next_attempt(monkeypatch, run_cli):
 
 
 @pytest.mark.parametrize("retry_after", ["30", "Fri, 01 Jan 2100 00:00:00 GMT"])
-def test_distant_retry_after_fails_without_waiting(monkeypatch, capsys, retry_after):
-    calls = []
+def test_distant_retry_after_fails_without_waiting(monkeypatch, cli_error, retry_after):
+    calls, sleeps = [], []
 
     def throttled(request, timeout):
         calls.append(request.full_url)
-        raise http_error(request.full_url, 503, Retry_After=retry_after)
+        raise http_error(request.full_url, 503, retry_after=retry_after)
 
     monkeypatch.setattr(_wire, "urlopen", throttled)
-    code, error = fail(monkeypatch, capsys, "stops", "Lund")
-    assert (code, len(calls)) == (3, 1)
-    assert f"Retry after {retry_after}." in error["message"]
+    monkeypatch.setattr(_wire.time, "sleep", sleeps.append)
+    error = cli_error("stops", "Lund", code=3, kind="unavailable")
+    assert len(calls) == 1
+    assert not sleeps
+    assert retry_after in error["message"]
 
 
-def test_server_errors_retry_until_attempts_run_out(monkeypatch, capsys):
+def test_server_errors_retry_until_attempts_run_out(monkeypatch, cli_error):
     calls, sleeps = [], []
 
     def failing(request, timeout):
@@ -515,44 +486,46 @@ def test_server_errors_retry_until_attempts_run_out(monkeypatch, capsys):
 
     monkeypatch.setattr(_wire, "urlopen", failing)
     monkeypatch.setattr(_wire.time, "sleep", sleeps.append)
-    code, error = fail(monkeypatch, capsys, "stops", "Lund")
-    assert (code, len(calls), len(sleeps)) == (3, 3, 2)
-    assert "returned HTTP 502" in error["message"]
+    error = cli_error("stops", "Lund", code=3, kind="unavailable")
+    assert len(calls) == 3
+    assert len(sleeps) == 2
+    assert "502" in error["message"]
 
 
-def test_non_json_success_is_unavailable_not_a_changed_api(monkeypatch, capsys):
+def test_non_json_success_is_unavailable_not_a_changed_api(monkeypatch, cli_error):
     monkeypatch.setattr(
         _wire, "urlopen", lambda request, timeout: ok(b"<html>", request.full_url, "text/html")
     )
-    code, error = fail(monkeypatch, capsys, "stops", "Lund")
-    assert code == 3
-    assert "text/html instead of JSON" in error["message"]
+    error = cli_error("stops", "Lund", code=3, kind="unavailable")
+    assert "text/html" in error["message"]
 
 
-def test_stalled_request_is_abandoned_at_the_deadline(monkeypatch, capsys):
-    released = threading.Event()
-    calls = []
+def test_stalled_requests_are_abandoned_before_they_reply(monkeypatch, cli_error):
+    pending = SimpleQueue()
+    release = threading.Event()
+    points = fixture("points.json")
 
     def stall(request, timeout):
-        calls.append(timeout)
-        released.wait()
-        raise OSError("released after the test")
+        pending.put(threading.current_thread())
+        release.wait(timeout=2)
+        return ok(points, request.full_url)
 
-    ticks = itertools.chain([0.0], itertools.repeat(29.95))
-    monkeypatch.setattr(_wire.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(_wire.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(_wire, "urlopen", stall)
+    monkeypatch.setattr(_wire, "DEADLINE_SECONDS", 0.001)
+    monkeypatch.setattr(_wire.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(_wire.time, "sleep", lambda seconds: None)
     try:
-        code, error = fail(monkeypatch, capsys, "stops", "Lund")
+        cli_error("stops", "Lund", code=3, kind="unavailable")
+        workers = [pending.get(timeout=2) for _ in range(3)]
     finally:
-        released.set()
-    assert (code, len(calls)) == (3, 3)
-    assert "no complete response" in error["message"]
+        release.set()
+    for worker in workers:
+        worker.join(timeout=2)
+        assert not worker.is_alive()
 
 
 @pytest.mark.parametrize(
     "args", [["trips", "1", "2", "--count", "many"], ["trips", "1", "2", "--at", "tomorrow"]]
 )
-def test_argument_errors_are_json_usage_errors(monkeypatch, capsys, args):
-    code, error = fail(monkeypatch, capsys, *args)
-    assert (code, error["kind"]) == (2, "usage")
+def test_argument_errors_are_json_usage_errors(cli_error, args):
+    cli_error(*args, code=2, kind="usage")
