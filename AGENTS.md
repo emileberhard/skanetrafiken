@@ -8,6 +8,7 @@ A public Python library and CLI for Skånetrafiken journey planning. Never commi
 | `src/skane/_client.py` | place resolution, journey filtering and translation into public models |
 | `src/skane/_models.py` | immutable public models and their JSON serialization |
 | `src/skane/cli.py` | argument parsing, terminal output, and the one table of error kinds and exit codes |
+| `tests/test_cli.py` | offline library and CLI tests, with both matching and excluded journeys in the same filter test |
 | `tests/fixtures` | sanitized public timetable responses; tests never access the network |
 | `skills/skanetrafiken` | agent entry point |
 | `.github/workflows` | CI and release |
