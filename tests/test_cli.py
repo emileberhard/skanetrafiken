@@ -297,9 +297,9 @@ def test_dst_and_bare_time_means_today():
     assert cli.local_time("08:00", today).isoformat() == "2026-11-02T08:00:00+01:00"
     assert cli.local_time("2026-07-01 08:00", today).isoformat().endswith("+02:00")
     assert cli.local_time("2026-12-01 08:00", today).isoformat().endswith("+01:00")
-    with pytest.raises(skane.UsageError):
+    with pytest.raises(skane.UsageError, match="ambiguous"):
         cli.local_time("2026-10-25 02:30", today)
-    with pytest.raises(skane.UsageError):
+    with pytest.raises(skane.UsageError, match="nonexistent"):
         cli.local_time("2026-03-29 02:30", today)
 
 
@@ -524,8 +524,7 @@ def test_stalled_requests_are_abandoned_before_they_reply(monkeypatch, cli_error
         assert not worker.is_alive()
 
 
-@pytest.mark.parametrize(
-    "args", [["trips", "1", "2", "--count", "many"], ["trips", "1", "2", "--at", "tomorrow"]]
-)
-def test_argument_errors_are_json_usage_errors(cli_error, args):
-    cli_error(*args, code=2, kind="usage")
+@pytest.mark.parametrize(("option", "invalid"), [("--count", "three"), ("--at", "tomorrow")])
+def test_argument_errors_are_json_usage_errors(cli_error, option, invalid):
+    error = cli_error("trips", "1", "2", option, invalid, code=2, kind="usage")
+    assert invalid in error["message"]
