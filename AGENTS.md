@@ -4,7 +4,8 @@ A public Python library and CLI for Skånetrafiken journey planning. Never commi
 
 | Path | Owns |
 | --- | --- |
-| `src/skane/_wire.py` | everything Skånetrafiken's API defines: requests, paging, response models and errors; also the time budget and retries |
+| `src/skane/_wire.py` | requests, paging, errors, time budget and retries |
+| `src/skane/_schema.py` | upstream response models, loaded during the first request |
 | `src/skane/_client.py` | place resolution, journey filtering and translation into public models |
 | `src/skane/_models.py` | immutable public models, their JSON form and the Stockholm time zone |
 | `src/skane/cli.py` | arguments, terminal output, and the one table of error kinds, meanings and exit codes, which also writes the help text |
@@ -22,6 +23,7 @@ A public Python library and CLI for Skånetrafiken journey planning. Never commi
 - Compare times in UTC. Python ignores the offset between two times in the same zone, which mixes up the hour that repeats in autumn.
 - With `--json`, every `SkaneError` prints as JSON on stdout, argument errors included. The CLI looks for `--json` in argv because a parse error has no namespace yet.
 - Lookups run concurrently; pages are sequential because each needs the previous cursor.
+- TPS4007 on a later page ends the search. On the first page it remains a usage error.
 - A filter test holds matching and excluded journeys together.
 
 ## Commands
@@ -35,4 +37,4 @@ A public Python library and CLI for Skånetrafiken journey planning. Never commi
 
 Push an annotated `MAJOR.MINOR.PATCH` tag on main, newer than every other version tag. Its message becomes the release notes. The workflow waits for main's CI on that commit, builds with the tag as version, and then publishes the GitHub release and the PyPI package independently. Recover with a higher patch tag; never overwrite a release.
 
-PyPI needs an account with a trusted publisher for `skane` and the `pypi` environment. Until one exists that job alone fails, rerunning it within 30 days publishes the same files, and the install commands in the README and the skill point at the repository.
+PyPI needs an account with a trusted publisher for `skane` and the `pypi` environment. Enable the repository variable `PYPI_ENABLED=true` only after that setup. Until then, install from GitHub.

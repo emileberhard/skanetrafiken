@@ -1,25 +1,28 @@
 import argparse
+import io
+import itertools
 import json
 import os
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
 from typing import Never
 
 from skane import (
     ArriveBy,
     DepartAt,
     InvalidResponseError,
+    Leg,
     Place,
     SkaneError,
     StopTime,
     Timing,
-    Trips,
+    Trip,
     UnavailableError,
     UnresolvedPlaceError,
     UsageError,
-    VehicleTrip,
+    VehicleStop,
     stops,
     trips,
     vehicle_trip,
@@ -107,7 +110,7 @@ def parser() -> Parser:
 def local_time(value: str, today: date) -> datetime:
     try:
         if re.fullmatch(r"\d{2}:\d{2}", value):
-            parsed = datetime.combine(today, time.fromisoformat(value))
+            parsed = datetime.fromisoformat(f"{today} {value}")
         elif not re.fullmatch(
             r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?", value
         ):
@@ -115,7 +118,7 @@ def local_time(value: str, today: date) -> datetime:
         else:
             parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is not None:
-            return parsed.astimezone(STOCKHOLM)
+            return parsed
         a = parsed.replace(tzinfo=STOCKHOLM, fold=0)
         b = parsed.replace(tzinfo=STOCKHOLM, fold=1)
         if a.utcoffset() != b.utcoffset():
@@ -141,46 +144,39 @@ def _clock(value: StopTime | Timing | None) -> str:
     return f"{scheduled}→{expected} ({value.delay_minutes:+d} min)"
 
 
-def _status(text: str) -> str:
-    return (
-        f"\033[1;31m{text}\033[0m" if sys.stdout.isatty() and "NO_COLOR" not in os.environ else text
+def _cancelled(cancelled: bool) -> str:
+    if not cancelled:
+        return ""
+    colored = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    return " \033[1;31mCANCELLED\033[0m" if colored else " CANCELLED"
+
+
+def _place_line(place: Place) -> str:
+    return f"{place.id}  {place.name}  {place.type}  {place.area or '—'}  {place.lat},{place.lon}"
+
+
+def _words(*values: str | None) -> str:
+    return " ".join(value for value in values if value)
+
+
+def _leg_text(leg: Leg) -> str:
+    start, end = (
+        _words(stop.name, stop.platform, _clock(stop)) for stop in (leg.origin, leg.destination)
     )
+    label = _words(leg.name, leg.line, leg.towards)
+    return f"{label} ({start} → {end}){_cancelled(leg.cancelled)}"
 
 
-def _places(places: tuple[Place, ...]) -> None:
-    for place in places:
-        print(
-            f"{place.id}  {place.name}  {place.type}  {place.area or '—'}  {place.lat},{place.lon}"
-        )
+def _trip_line(trip: Trip) -> str:
+    legs = " · ".join(_leg_text(leg) for leg in trip.legs)
+    notices = "; ".join([*trip.notices, *(notice for leg in trip.legs for notice in leg.notices)])
+    warning = f"  ⚠ {notices}" if notices else ""
+    return f"{trip.departure:%Y-%m-%d %H:%M}–{trip.arrival:%H:%M}  {legs}{warning}"
 
 
-def _trips(result: Trips) -> None:
-    for journey in result.trips:
-        parts = []
-        for leg in journey.legs:
-            label = " ".join(str(v) for v in (leg.name, leg.line, leg.towards) if v)
-            start = " ".join(
-                v for v in (leg.origin.name, leg.origin.platform, _clock(leg.origin)) if v
-            )
-            end = " ".join(
-                v
-                for v in (leg.destination.name, leg.destination.platform, _clock(leg.destination))
-                if v
-            )
-            cancelled = " " + _status("CANCELLED") if leg.cancelled else ""
-            parts.append(f"{label} ({start} → {end}){cancelled}")
-        notices = journey.notices + tuple(notice for leg in journey.legs for notice in leg.notices)
-        print(
-            f"{journey.departure:%Y-%m-%d %H:%M}–{journey.arrival:%H:%M}  {' · '.join(parts)}"
-            + ("  ⚠ " + "; ".join(notices) if notices else "")
-        )
-
-
-def _leg(result: VehicleTrip) -> None:
-    for stop in result.stops:
-        cancelled = " " + _status("CANCELLED") if stop.cancelled else ""
-        times = f"{_clock(stop.arrival)} / {_clock(stop.departure)}"
-        print(f"{times}  {stop.name}  {stop.platform or ''}{cancelled}")
+def _stop_line(stop: VehicleStop) -> str:
+    times = f"{_clock(stop.arrival)} / {_clock(stop.departure)}"
+    return f"{times}  {stop.name}  {stop.platform or ''}{_cancelled(stop.cancelled)}"
 
 
 def _report_error(error: SkaneError, as_json: bool) -> Never:
@@ -204,35 +200,45 @@ def _run(args: argparse.Namespace) -> None:
         if args.json:
             print(json.dumps({"places": [p.to_dict() for p in places]}, ensure_ascii=False))
         else:
-            _places(places)
+            for item in places:
+                print(_place_line(item))
     elif args.command == "trips":
         today = datetime.now(STOCKHOLM).date()
         when = (
             DepartAt(local_time(args.at, today))
-            if args.at
+            if args.at is not None
             else ArriveBy(local_time(args.arrive_by, today))
-            if args.arrive_by
+            if args.arrive_by is not None
             else None
         )
         journeys = trips(args.origin, args.destination, when, line=args.line, count=args.count)
         if args.json:
             print(journeys.to_json())
         else:
-            _trips(journeys)
+            for item in journeys.trips:
+                print(_trip_line(item))
     else:
         vehicle = vehicle_trip(args.leg_id)
         if args.json:
             print(vehicle.to_json())
         else:
-            _leg(vehicle)
+            for item in vehicle.stops:
+                print(_stop_line(item))
+
+
+def wants_json(arguments: list[str]) -> bool:
+    options = itertools.takewhile(lambda argument: argument != "--", arguments)
+    return any(len(option) > 2 and "--json".startswith(option) for option in options)
 
 
 def main() -> None:
-    wants_json = "--json" in sys.argv[1:]
+    as_json = wants_json(sys.argv[1:])
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8" if as_json else None, errors="replace")
     try:
         _run(parser().parse_args())
     except SkaneError as exc:
-        _report_error(exc, wants_json)
+        _report_error(exc, as_json)
 
 
 if __name__ == "__main__":

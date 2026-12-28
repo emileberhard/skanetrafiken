@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import re
-from concurrent.futures import ThreadPoolExecutor
+import unicodedata
+from concurrent.futures import FIRST_EXCEPTION, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from skane import _wire
 from skane._errors import UnresolvedPlaceError, UsageError
@@ -19,6 +23,9 @@ from skane._models import (
     VehicleStop,
     VehicleTrip,
 )
+
+if TYPE_CHECKING:
+    from skane import _schema
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +46,19 @@ def _point(type: str, id: str, lat: float, lon: float) -> _wire.StopArea | _wire
     return _wire.StopArea(id) if type == "STOP_AREA" else _wire.Location(lat, lon)
 
 
+def _text(value: str, name: str) -> str:
+    text = unicodedata.normalize("NFC", value).strip()
+    if not text:
+        raise UsageError(f"{name} must not be empty.")
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise UsageError(f"{name} {value!r} is not valid Unicode text.") from None
+    return text
+
+
 def stops(query: str) -> tuple[Place, ...]:
-    return _stops(query, _wire.new_deadline())
+    return _stops(_text(query, "Place"), _wire.new_deadline())
 
 
 def _stops(query: str, deadline: float) -> tuple[Place, ...]:
@@ -60,6 +78,7 @@ def _stops(query: str, deadline: float) -> tuple[Place, ...]:
 def _resolve(query: str | Place, deadline: float) -> _Endpoint:
     if isinstance(query, Place):
         return _Endpoint(_point(query.type, query.id, query.lat, query.lon), query.name)
+    query = _text(query, "Place")
     if re.fullmatch(r"\d+", query):
         return _Endpoint(_wire.StopArea(query), None)
     match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*", query)
@@ -89,7 +108,7 @@ def _timing(
     )
 
 
-def _stop_time(stop: _wire.StopTime) -> StopTime:
+def _stop_time(stop: _schema.StopTime) -> StopTime:
     timing = _timing(stop.time, stop.deviation, stop.timeOmitted, None)
     return StopTime(
         id=stop.id2,
@@ -103,7 +122,7 @@ def _stop_time(stop: _wire.StopTime) -> StopTime:
     )
 
 
-def _leg(link: _wire.Link) -> Leg:
+def _leg(link: _schema.Link) -> Leg:
     line = link.line
     mode = "train" if line.type.lower().startswith("train") else line.type.lower()
     return Leg(
@@ -120,7 +139,7 @@ def _leg(link: _wire.Link) -> Leg:
     )
 
 
-def _trip(journey: _wire.Journey) -> Trip:
+def _trip(journey: _schema.Journey) -> Trip:
     legs = tuple(_leg(link) for link in journey.routeLinks)
     origin, destination = legs[0].origin, legs[-1].destination
     return Trip(
@@ -148,9 +167,16 @@ def trips(
     deadline = _wire.new_deadline()
     if count < 1:
         raise UsageError("count must be at least 1.")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_resolve, q, deadline) for q in (origin, destination)]
-        start, end = (future.result() for future in futures)
+    if line is not None:
+        line = _text(line, "line")
+    lookups = [
+        _wire.in_background(lambda q=q: _resolve(q, deadline)) for q in (origin, destination)
+    ]
+    done, _ = wait(lookups, return_when=FIRST_EXCEPTION)
+    for lookup in lookups:
+        if lookup in done:
+            lookup.result()
+    start, end = (lookup.result() for lookup in lookups)
     arrive_by = isinstance(when, ArriveBy)
     search = _wire.JourneySearch(start.point, end.point, when.time if when else None, arrive_by)
     boundary = when.time.astimezone(UTC) if when else datetime.now(UTC)
@@ -182,13 +208,13 @@ def _place_ref(end: _Endpoint, stop: StopTime | None) -> PlaceRef:
     return PlaceRef(_public_id(end.point), name)
 
 
-def _call_timing(call: _wire.Timing | None) -> Timing | None:
+def _call_timing(call: _schema.Timing | None) -> Timing | None:
     if call is None:
         return None
     return _timing(call.time, call.deviation, call.timeOmitted, call.passed)
 
 
-def _vehicle_stop(stop: _wire.TripStop) -> VehicleStop:
+def _vehicle_stop(stop: _schema.TripStop) -> VehicleStop:
     return VehicleStop(
         stop.id,
         stop.name,
@@ -201,5 +227,5 @@ def _vehicle_stop(stop: _wire.TripStop) -> VehicleStop:
 
 
 def vehicle_trip(leg_id: str) -> VehicleTrip:
-    response = _wire.vehicle_trip(leg_id, _wire.new_deadline())
+    response = _wire.vehicle_trip(_text(leg_id, "Leg id"), _wire.new_deadline())
     return VehicleTrip(tuple(_vehicle_stop(stop) for stop in response.stops))

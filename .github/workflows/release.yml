@@ -54,6 +54,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
   publish-pypi:
+    if: vars.PYPI_ENABLED == 'true'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

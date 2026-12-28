@@ -1,21 +1,28 @@
+import gzip
 import io
+import itertools
 import json
+import random
+import subprocess
 import sys
 import threading
+import unicodedata
 from datetime import UTC, date, datetime
 from email.message import Message
 from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
+from typing import get_args
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.response import addinfourl
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import BaseModel
 
 import skane
-from skane import _wire, cli
+from skane import _schema, _wire, cli
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BUS_TRIPS = ("trips", "9021012081116000", "9021012080117000")
@@ -83,6 +90,78 @@ def bus_search(url):
     if urlparse(url).path.endswith("/Points"):
         return fixture("points.json")
     return fixture("journey-bus.json")
+
+
+UNUSED_FIELDS = {
+    "ErrorDetail": {"Parameters"},
+    "ErrorEnvelope": {"Api"},
+    "Journey": {"deviationTag", "id", "journeyKey", "sequenceNo", "transportMode"},
+    "Journeys": {
+        "api",
+        "id",
+        "refreshRateSeconds",
+        "time",
+        "tooLongWalkJourneys",
+        "usedSearchTime",
+    },
+    "Line": {
+        "color",
+        "gid",
+        "iconColor",
+        "lineNo",
+        "lineNoString",
+        "occupancySupport",
+        "operatorId",
+        "operatorName",
+        "outlineColor",
+        "runNo",
+        "subType",
+    },
+    "Link": {"operatingDayDate"},
+    "Notice": {"infoLinks", "prio"},
+    "Point": {"countryCode", "countyCode"},
+    "Points": {"api"},
+    "StopTime": {
+        "coordinate",
+        "passed",
+        "scheduledStopPointCoordinate",
+        "stopPointCoordinate",
+        "timePoint",
+    },
+    "Timing": {"observedTime", "timePoint"},
+    "TripStops": {"api", "refreshRateSeconds", "stopHash", "time"},
+}
+
+
+def nested_models(annotation):
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return [annotation]
+    return [model for inner in get_args(annotation) for model in nested_models(inner)]
+
+
+def unread_fields(model, value):
+    if isinstance(value, list):
+        return {field for item in value for field in unread_fields(model, item)}
+    known = {f.alias or name: f.annotation for name, f in model.model_fields.items()}
+    unread = {(model.__name__, name) for name in value.keys() - known.keys()}
+    for name in value.keys() & known.keys():
+        for inner in nested_models(known[name]):
+            if value[name] is not None:
+                unread |= unread_fields(inner, value[name])
+    return unread
+
+
+def test_every_recorded_field_is_read_or_deliberately_unused():
+    replies = {
+        "error": _schema.ErrorEnvelope,
+        "journey": _schema.Journeys,
+        "points": _schema.Points,
+        "route": _schema.TripStops,
+    }
+    found = set()
+    for path in FIXTURES.glob("*.json"):
+        found |= unread_fields(replies[path.stem.split("-")[0]], fixture(path.name))
+    assert found == {(model, name) for model, names in UNUSED_FIELDS.items() for name in names}
 
 
 def test_bus_json_contract(monkeypatch, run_cli):
@@ -284,12 +363,35 @@ def test_arrive_by_pages_backwards(monkeypatch, run_cli):
     result = json.loads(
         run_cli(*BUS_TRIPS, "--arrive-by", "2026-11-02 06:35", "--count", "2", "--json")
     )
+    assert [request["journeysAfter"] for request in requests] == [["10"], ["50"]]
     assert requests[0]["arrival"] == ["true"]
     assert requests[0]["journeyDateTime"] == ["2026-11-02T05:35:00.000Z"]
     assert [t["departure"] for t in result["trips"]] == [
         "2026-11-02T06:09:00+01:00",
         "2026-11-02T06:17:00+01:00",
     ]
+
+
+def test_an_empty_later_page_keeps_the_trips_already_found(monkeypatch, run_cli, cli_error):
+    empty = {"Error": {"Code": "TPS4007", "Source": "Client", "Message": "No journeys found."}}
+    bus = fixture("journey-bus.json")
+
+    def page(request, timeout):
+        if parse_qs(urlparse(request.full_url).query).keys() & {"nextCursor", "prevCursor"}:
+            raise http_error(request.full_url, 400, json.dumps(empty).encode())
+        return ok(bus, request.full_url)
+
+    monkeypatch.setattr(_wire, "urlopen", page)
+    for option, at in (("--at", "2026-11-02 05:00"), ("--arrive-by", "2026-11-02 23:00")):
+        result = json.loads(run_cli(*BUS_TRIPS, option, at, "--count", "60", "--json"))
+        assert len(result["trips"]) == len(bus["journeys"])
+
+    def nothing(request, timeout):
+        raise http_error(request.full_url, 400, json.dumps(empty).encode())
+
+    monkeypatch.setattr(_wire, "urlopen", nothing)
+    error = cli_error(*BUS_TRIPS, code=2, kind="usage")
+    assert "No journeys found." in error["message"]
 
 
 def test_dst_and_bare_time_means_today():
@@ -301,6 +403,18 @@ def test_dst_and_bare_time_means_today():
         cli.local_time("2026-10-25 02:30", today)
     with pytest.raises(skane.UsageError, match="nonexistent"):
         cli.local_time("2026-03-29 02:30", today)
+
+
+def test_bare_and_dated_times_mean_the_same():
+    def meaning(value):
+        try:
+            return cli.local_time(value, date(2026, 11, 2))
+        except skane.UsageError:
+            return None
+
+    for hour, minute in itertools.product(range(30), (0, 30, 59, 60)):
+        bare = f"{hour:02}:{minute:02}"
+        assert meaning(bare) == meaning(f"2026-11-02 {bare}"), bare
 
 
 def test_walk_distance_and_train_mode(monkeypatch, run_cli):
@@ -510,6 +624,29 @@ def test_server_errors_retry_until_attempts_run_out(monkeypatch, cli_error):
     assert "502" in error["message"]
 
 
+def test_gzip_replies_read_like_plain_ones(monkeypatch, run_cli, cli_error):
+    def compressed(reply):
+        reply.headers["Content-Encoding"] = "gzip"
+        reply.fp = io.BytesIO(gzip.compress(reply.read()))
+        reply.read = reply.fp.read
+        return reply
+
+    monkeypatch.setattr(
+        _wire,
+        "urlopen",
+        lambda request, timeout: compressed(ok(fixture("points.json"), request.full_url)),
+    )
+    assert json.loads(run_cli("stops", "Lund", "--json"))["places"]
+
+    def rejected(request, timeout):
+        body = json.dumps(fixture("error-client.json")).encode()
+        raise compressed(http_error(request.full_url, 400, body))
+
+    monkeypatch.setattr(_wire, "urlopen", rejected)
+    error = cli_error("trips", "1", "2", code=2, kind="usage")
+    assert "Departure point could not be found." in error["message"]
+
+
 def test_non_json_success_is_unavailable_not_a_changed_api(monkeypatch, cli_error):
     monkeypatch.setattr(
         _wire, "urlopen", lambda request, timeout: ok(b"<html>", request.full_url, "text/html")
@@ -542,7 +679,115 @@ def test_stalled_requests_are_abandoned_before_they_reply(monkeypatch, cli_error
         assert not worker.is_alive()
 
 
+def test_a_rejected_place_does_not_wait_for_the_other_lookup(monkeypatch, cli_error):
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def stall(request, timeout):
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+        return ok(fixture("points.json"), request.full_url)
+
+    monkeypatch.setattr(_wire, "urlopen", stall)
+    error = cli_error("trips", "99,13", "Malmö C", code=2, kind="usage")
+    assert "Invalid coordinates" in error["message"]
+    assert not finished.is_set()
+    release.set()
+    assert started.wait(timeout=5)
+    assert finished.wait(timeout=5)
+
+
+def test_an_unexpected_failure_in_a_request_surfaces_as_itself(monkeypatch):
+    def broken(request, timeout):
+        raise LookupError("defect")
+
+    monkeypatch.setattr(_wire, "urlopen", broken)
+    with pytest.raises(LookupError, match="defect"):
+        skane.stops("Lund")
+
+
+PIECES = ["", " ", "Lund C", "o\u0308", "\udcf6", "1", "55.6,13.0", "99,13", "0001-01-01 00:00"]
+PIECES += ["9999-12-31T23:59-05:00", "9999-12-31 23:59", "24:00", "¤|/..", "--js", "--", "171"]
+
+
+def test_no_input_crashes_and_every_json_failure_is_json(monkeypatch, capsys):
+    def answer(url):
+        return fixture("route-realtime.json") if "/RouteLink/" in url else bus_search(url)
+
+    respond(monkeypatch, answer)
+    pick = random.Random(1)
+    commands = [
+        lambda: ["stops", pick.choice(PIECES)],
+        lambda: ["leg", pick.choice(PIECES)],
+        lambda: ["trips", pick.choice(PIECES), pick.choice(PIECES)],
+        lambda: ["trips", "1", "2", pick.choice(["--at", "--arrive-by"]), pick.choice(PIECES)],
+        lambda: ["trips", "1", "2", "--line", pick.choice(PIECES)],
+    ]
+    for _ in range(300):
+        args = [*pick.choice(commands)(), *pick.choice([[], ["--json"], ["--js"], ["--", "x"]])]
+        monkeypatch.setattr(sys, "argv", ["skane", *args])
+        code = 0
+        try:
+            cli.main()
+        except SystemExit as exited:
+            code = exited.code
+        assert code in {0, 2}, args
+        out = capsys.readouterr().out
+        if cli.wants_json(args):
+            json.loads(out)
+        else:
+            assert code == 0 or not out, args
+
+
+def test_an_empty_value_is_never_an_absent_option(monkeypatch, cli_error):
+    respond(monkeypatch, bus_search)
+    for option in ("--at", "--arrive-by", "--line"):
+        cli_error(*BUS_TRIPS, option, "", code=2, kind="usage")
+    cli_error("leg", "", code=2, kind="usage")
+
+
+def test_place_names_match_however_they_are_typed(monkeypatch):
+    raw = fixture("points.json")
+    names = [p["name"] for p in raw["points"] if "ö" in p["name"].casefold()]
+    assert names
+    requested = []
+
+    def answer(url):
+        if urlparse(url).path.endswith("/Points"):
+            requested.append(parse_qs(urlparse(url).query)["name"][0])
+            return raw
+        return fixture("journey-bus.json")
+
+    respond(monkeypatch, answer)
+    for name in names:
+        assert skane.trips(f" {unicodedata.normalize('NFD', name)} ", "1").origin.name == name
+        assert requested.pop() == name
+
+
+def test_output_survives_a_legacy_encoding(monkeypatch):
+    respond(monkeypatch, bus_search)
+    for arguments in ([], ["--json"]):
+        raw = io.BytesIO()
+        monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+        monkeypatch.setattr(
+            sys, "argv", ["skane", *BUS_TRIPS, "--at", "2026-11-02 05:00", *arguments]
+        )
+        cli.main()
+        sys.stdout.flush()
+        if arguments:
+            assert json.loads(raw.getvalue())["to"]["name"] == "Malmö Kungsgatan"
+        else:
+            assert "Malmö Kungsgatan" in raw.getvalue().decode("cp1252")
+
+
 @pytest.mark.parametrize(("option", "invalid"), [("--count", "three"), ("--at", "tomorrow")])
 def test_argument_errors_are_json_usage_errors(cli_error, option, invalid):
     error = cli_error("trips", "1", "2", option, invalid, code=2, kind="usage")
     assert invalid in error["message"]
+
+
+def test_importing_the_cli_leaves_pydantic_to_the_first_request():
+    code = "import sys, skane.cli; sys.exit('pydantic' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0

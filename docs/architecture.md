@@ -8,7 +8,7 @@ Ticketing, a departure board, caching and other operators are out of scope.
 
 ## Upstream API
 
-The planner behind [skanetrafiken.se](https://www.skanetrafiken.se/) needs no key, but it is undocumented and can change. `src/skane/_wire.py` holds its address, headers, endpoints and models. What the code can't show:
+The planner behind [skanetrafiken.se](https://www.skanetrafiken.se/) needs no key, but it is undocumented and can change. `src/skane/_wire.py` holds its address, headers, endpoints and paging. `src/skane/_schema.py` validates the response models. What the code can't show:
 
 - No departure board is known that works without a key.
 - **Realtime in journeys varies.** On 2026-11-02 at 07:15, journeys between Lund and Malmö carried a departure delay for 0 of 10 legs while RouteLink carried one for 7. On 2026-12-28 at 16:00, journeys carried one for all 45 legs checked, and it matched RouteLink for all 14 compared.

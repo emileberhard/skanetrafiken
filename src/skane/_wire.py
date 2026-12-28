@@ -1,23 +1,35 @@
+from __future__ import annotations
+
+import gzip
 import random
-import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from importlib.metadata import version
-from queue import SimpleQueue
-from typing import Annotated
+from types import ModuleType
+from typing import TYPE_CHECKING
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, StrictInt, ValidationError
+if TYPE_CHECKING:
+    from pydantic import BaseModel
 
-from skane._errors import InvalidResponseError, SkaneError, UnavailableError, UsageError
+    from skane._schema import ErrorDetail, Journey, Point, TripStops
+
+from skane._errors import (
+    InvalidResponseError,
+    NoJourneysError,
+    SkaneError,
+    UnavailableError,
+    UsageError,
+)
 
 BASE = "https://www.skanetrafiken.se/gw-tps/api"
 VERSION = version("skane")
@@ -29,110 +41,9 @@ JOURNEY_PAGES = 10
 HEADERS = {
     "Search-Engine-Environment": "TjP",
     "Accept-Language": "sv-SE",
+    "Accept-Encoding": "gzip",
     "User-Agent": f"skane/{VERSION}",
 }
-
-
-def _meters(value: object) -> object:
-    if not isinstance(value, str):
-        return value
-    match = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(m|km)\s*", value, re.IGNORECASE)
-    if match is None:
-        raise ValueError("expected a distance such as '903 m' or '1,2 km'")
-    meters = Decimal(match.group(1).replace(",", "."))
-    if match.group(2).lower() == "km":
-        meters *= 1000
-    if meters != meters.to_integral_value():
-        raise ValueError("expected a whole number of meters")
-    return int(meters)
-
-
-class Point(BaseModel):
-    id2: str
-    name: str
-    type: str
-    area: str | None = None
-    lat: float
-    lon: float
-
-
-class Points(BaseModel):
-    points: list[Point]
-
-
-class StopTime(BaseModel):
-    name: str
-    id2: str | None = None
-    time: AwareDatetime
-    deviation: StrictInt | None = None
-    timeOmitted: bool = False
-    pos: str | None = None
-    scheduledPos: str | None = None
-
-
-class Notice(BaseModel):
-    text: str
-
-
-class Line(BaseModel):
-    name: str
-    type: str
-    no: str | None = None
-    towards: str | None = None
-    distance: Annotated[int, BeforeValidator(_meters)] | None = None
-
-
-class Link(BaseModel):
-    id: str | None = None
-    origin: StopTime = Field(alias="from")
-    destination: StopTime = Field(alias="to")
-    line: Line
-    canceled: bool = False
-    deviations: list[Notice]
-
-
-class Journey(BaseModel):
-    noOfChanges: int
-    routeLinks: list[Link] = Field(min_length=1)
-    deviationTags: list[Notice] = []
-
-
-class Journeys(BaseModel):
-    journeys: list[Journey]
-    nextCursor: str | None = None
-    prevCursor: str | None = None
-
-
-class Timing(BaseModel):
-    time: AwareDatetime
-    deviation: StrictInt | None = None
-    passed: bool | None = None
-    canceled: bool = False
-    timeOmitted: bool = False
-
-
-class TripStop(BaseModel):
-    name: str
-    id: str | None = None
-    pos: str | None = None
-    scheduledPos: str | None = None
-    arrival: Timing | None = None
-    departure: Timing | None = None
-
-
-class TripStops(BaseModel):
-    stops: list[TripStop]
-
-
-class ErrorDetail(BaseModel):
-    Code: str
-    Source: str
-    Message: str
-    Details: str | None = None
-
-
-class ErrorEnvelope(BaseModel):
-    Error: ErrorDetail
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,9 +82,17 @@ class _Retry:
 type _Rule = Callable[[int, ErrorDetail | None, str], SkaneError | None]
 
 
+def _load_schema() -> ModuleType:
+    from skane import _schema
+
+    return _schema
+
+
 def _error_detail(data: bytes) -> ErrorDetail | None:
+    from pydantic import ValidationError
+
     try:
-        return ErrorEnvelope.model_validate_json(data).Error
+        return _load_schema().ErrorEnvelope.model_validate_json(data).Error
     except ValidationError:
         return None
 
@@ -201,39 +120,32 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _fetch(request: Request, timeout: float) -> _Reply:
-    replies: SimpleQueue[_Reply | OSError | HTTPException] = SimpleQueue()
-    worker = threading.Thread(target=_deliver, args=(request, timeout, replies), daemon=True)
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        raise TimeoutError(f"no complete response within {timeout:.1f} seconds")
-    reply = replies.get_nowait()
-    if isinstance(reply, _Reply):
-        return reply
-    raise reply
+def in_background[T](work: Callable[[], T]) -> Future[T]:
+    future: Future[T] = Future()
 
+    def run() -> None:
+        try:
+            future.set_result(work())
+        except BaseException as exc:  # noqa: BLE001
+            future.set_exception(exc)
 
-def _deliver(
-    request: Request, timeout: float, replies: SimpleQueue[_Reply | OSError | HTTPException]
-) -> None:
-    try:
-        replies.put(_open(request, timeout))
-    except (OSError, HTTPException) as exc:
-        replies.put(exc)
+    threading.Thread(target=run, daemon=True).start()
+    return future
 
 
 def _open(request: Request, timeout: float) -> _Reply:
     try:
         with urlopen(request, timeout=timeout) as response:
-            return _Reply(
-                response.status, response.read(), response.headers.get_content_type(), None
-            )
+            return _reply(response.status, response.headers, response.read())
     except HTTPError as exc:
         with exc:
-            return _Reply(
-                exc.code, exc.read(), exc.headers.get_content_type(), exc.headers.get("Retry-After")
-            )
+            return _reply(exc.code, exc.headers, exc.read())
+
+
+def _reply(status: int, headers: Message, body: bytes) -> _Reply:
+    if headers.get("Content-Encoding") == "gzip":
+        body = gzip.decompress(body)
+    return _Reply(status, body, headers.get_content_type(), headers.get("Retry-After"))
 
 
 def _retry_after(header: str | None, now: datetime) -> float:
@@ -252,6 +164,8 @@ def _retry_after(header: str | None, now: datetime) -> float:
 def _outcome[T: BaseModel](
     path: str, reply: _Reply, model: type[T], rule: _Rule, now: datetime
 ) -> T | _Retry:
+    from pydantic import ValidationError
+
     if 200 <= reply.status < 300:
         if reply.content_type != "application/json":
             raise UnavailableError(
@@ -284,15 +198,24 @@ def _outcome[T: BaseModel](
 
 
 def _get[T: BaseModel](
-    path: str, params: dict[str, str], model: type[T], deadline: float, rule: _Rule
+    path: str,
+    params: dict[str, str],
+    load_model: Callable[[], type[T]],
+    deadline: float,
+    rule: _Rule,
 ) -> T:
     url = BASE + path + ("?" + urlencode(params) if params else "")
     request = Request(url, headers=HEADERS)
     reason = ""
     for attempt in range(ATTEMPTS):
         wait = 0.0
+        timeout = min(REQUEST_SECONDS, _remaining(deadline))
+        pending = in_background(lambda timeout=timeout: _open(request, timeout))
+        model = load_model()
         try:
-            reply = _fetch(request, min(REQUEST_SECONDS, _remaining(deadline)))
+            reply = pending.result(min(timeout, _remaining(deadline)))
+        except TimeoutError:
+            reason = f"no complete response within {timeout:.1f} seconds"
         except (OSError, HTTPException) as exc:
             reason = str(exc)
         else:
@@ -318,6 +241,12 @@ def _moved_endpoint(status: int, detail: ErrorDetail | None, message: str) -> Sk
     return None
 
 
+def _no_journeys(status: int, detail: ErrorDetail | None, message: str) -> SkaneError | None:
+    if detail is not None and detail.Code == "TPS4007":
+        return NoJourneysError(message)
+    return _moved_endpoint(status, detail, message)
+
+
 def _malformed_leg_id(status: int, detail: ErrorDetail | None, message: str) -> SkaneError | None:
     if (
         detail is not None
@@ -329,7 +258,9 @@ def _malformed_leg_id(status: int, detail: ErrorDetail | None, message: str) -> 
 
 
 def points(query: str, deadline: float) -> list[Point]:
-    return _get("/v2/Points", {"name": query}, Points, deadline, _moved_endpoint).points
+    return _get(
+        "/v2/Points", {"name": query}, lambda: _load_schema().Points, deadline, _moved_endpoint
+    ).points
 
 
 def _journey_point(prefix: str, point: StopArea | Location) -> dict[str, str]:
@@ -359,16 +290,28 @@ def journey_pages(search: JourneySearch, deadline: float) -> Iterator[list[Journ
         params["journeyDateTime"] = _journey_time(search.time)
     cursors: set[str] = set()
     for _ in range(JOURNEY_PAGES):
-        page = _get("/v2/Journey", params, Journeys, deadline, _moved_endpoint)
+        try:
+            page = _get(
+                "/v2/Journey", params, lambda: _load_schema().Journeys, deadline, _no_journeys
+            )
+        except NoJourneysError:
+            if not cursors:
+                raise
+            return
         yield page.journeys
         cursor = page.prevCursor if search.arrive_by else page.nextCursor
         if not cursor or cursor in cursors:
             return
         cursors.add(cursor)
+        params["journeysAfter"] = "50"
         params["prevCursor" if search.arrive_by else "nextCursor"] = cursor
 
 
 def vehicle_trip(leg_id: str, deadline: float) -> TripStops:
     return _get(
-        "/v3/RouteLink/" + quote(leg_id, safe=""), {}, TripStops, deadline, _malformed_leg_id
+        "/v3/RouteLink/" + quote(leg_id, safe=""),
+        {},
+        lambda: _load_schema().TripStops,
+        deadline,
+        _malformed_leg_id,
     )

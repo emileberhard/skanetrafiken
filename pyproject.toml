@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "skane"
-version = "0.0.0"
+version = "0.1.0"
 description = "A Python library and CLI for Skånetrafiken journey planning"
 readme = "README.md"
 license = "MIT"

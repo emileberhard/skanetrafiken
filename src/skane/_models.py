@@ -1,9 +1,7 @@
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
-
-from pydantic.alias_generators import to_camel
 
 from skane._errors import UsageError
 
@@ -13,6 +11,8 @@ STOCKHOLM = ZoneInfo("Europe/Stockholm")
 
 
 def _json_name(field: str) -> str:
+    from pydantic.alias_generators import to_camel
+
     return {"origin": "from", "destination": "to"}.get(field) or to_camel(field)
 
 
@@ -139,3 +139,7 @@ class ArriveBy:
 def _require_aware(value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise UsageError("Journey time must include a timezone.")
+    try:
+        value.astimezone(UTC)
+    except OverflowError:
+        raise UsageError(f"Journey time {value} is out of range.") from None
