@@ -5,7 +5,7 @@ description: "Find Skåne bus and train journeys, departure and arrival times, d
 
 # Skånetrafiken
 
-Run `skane --version` to check the CLI; install with `uv tool install skane` or run with `uvx skane`. Use `skane --help` and each command's `--help` for the full interface.
+Run `skane --version` to check the CLI; install with `uv tool install git+https://github.com/emileberhard/skanetrafiken` or run with `uvx --from git+https://github.com/emileberhard/skanetrafiken skane`. Use `skane --help` and each command's `--help` for the full interface.
 
 ```sh
 skane stops Jupitergatan

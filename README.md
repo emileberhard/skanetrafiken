@@ -3,8 +3,8 @@
 A Python library and CLI for Skånetrafiken journey planning. It uses the journey-planner API behind [skanetrafiken.se](https://www.skanetrafiken.se/) and is not affiliated with Skånetrafiken.
 
 ```sh
-uv add skane
-uv tool install skane
+uv add git+https://github.com/emileberhard/skanetrafiken
+uv tool install git+https://github.com/emileberhard/skanetrafiken
 skane stops Jupitergatan
 skane trips 'Lund Jupitergatan' 'Malmö Kungsgatan' --line 171 --json
 skane leg 'LEG_ID'
