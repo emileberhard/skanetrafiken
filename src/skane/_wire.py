@@ -1,3 +1,4 @@
+import gzip
 import random
 import re
 import threading
@@ -6,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from importlib.metadata import version
@@ -202,14 +204,16 @@ def _deliver(
 def _open(request: Request, timeout: float) -> _Reply:
     try:
         with urlopen(request, timeout=timeout) as response:
-            return _Reply(
-                response.status, response.read(), response.headers.get_content_type(), None
-            )
+            return _reply(response.status, response.headers, response.read())
     except HTTPError as exc:
         with exc:
-            return _Reply(
-                exc.code, exc.read(), exc.headers.get_content_type(), exc.headers.get("Retry-After")
-            )
+            return _reply(exc.code, exc.headers, exc.read())
+
+
+def _reply(status: int, headers: Message, body: bytes) -> _Reply:
+    if headers.get("Content-Encoding") == "gzip":
+        body = gzip.decompress(body)
+    return _Reply(status, body, headers.get_content_type(), headers.get("Retry-After"))
 
 
 def _retry_after(header: str | None, now: datetime) -> float:

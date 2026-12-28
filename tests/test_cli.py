@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import sys
@@ -490,6 +491,29 @@ def test_server_errors_retry_until_attempts_run_out(monkeypatch, cli_error):
     assert len(calls) == 3
     assert len(sleeps) == 2
     assert "502" in error["message"]
+
+
+def test_gzip_replies_read_like_plain_ones(monkeypatch, run_cli, cli_error):
+    def compressed(reply):
+        reply.headers["Content-Encoding"] = "gzip"
+        reply.fp = io.BytesIO(gzip.compress(reply.read()))
+        reply.read = reply.fp.read
+        return reply
+
+    monkeypatch.setattr(
+        _wire,
+        "urlopen",
+        lambda request, timeout: compressed(ok(fixture("points.json"), request.full_url)),
+    )
+    assert json.loads(run_cli("stops", "Lund", "--json"))["places"]
+
+    def rejected(request, timeout):
+        body = json.dumps(fixture("error-client.json")).encode()
+        raise compressed(http_error(request.full_url, 400, body))
+
+    monkeypatch.setattr(_wire, "urlopen", rejected)
+    error = cli_error("trips", "1", "2", code=2, kind="usage")
+    assert "Departure point could not be found." in error["message"]
 
 
 def test_non_json_success_is_unavailable_not_a_changed_api(monkeypatch, cli_error):
