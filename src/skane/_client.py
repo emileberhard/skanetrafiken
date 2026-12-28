@@ -3,11 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from skane import _wire
 from skane._errors import UnresolvedPlaceError, UsageError
 from skane._models import (
+    STOCKHOLM,
     ArriveBy,
     DepartAt,
     Leg,
@@ -20,8 +20,6 @@ from skane._models import (
     VehicleStop,
     VehicleTrip,
 )
-
-ZONE = ZoneInfo("Europe/Stockholm")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,8 +86,8 @@ def _timing(
     delay = None if omitted else deviation
     expected = None if delay is None else scheduled + timedelta(minutes=delay)
     return Timing(
-        scheduled.astimezone(ZONE),
-        expected.astimezone(ZONE) if expected else None,
+        scheduled.astimezone(STOCKHOLM),
+        expected.astimezone(STOCKHOLM) if expected else None,
         delay,
         omitted,
         passed,

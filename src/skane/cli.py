@@ -6,7 +6,6 @@ import sys
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Never
-from zoneinfo import ZoneInfo
 
 from skane import (
     ArriveBy,
@@ -25,10 +24,8 @@ from skane import (
     trips,
     vehicle_trip,
 )
-from skane._models import JSONValue
+from skane._models import STOCKHOLM, JSONValue
 from skane._wire import DEADLINE_SECONDS, VERSION
-
-ZONE = ZoneInfo("Europe/Stockholm")
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +115,9 @@ def local_time(value: str, today: date) -> datetime:
         else:
             parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is not None:
-            return parsed.astimezone(ZONE)
-        a = parsed.replace(tzinfo=ZONE, fold=0)
-        b = parsed.replace(tzinfo=ZONE, fold=1)
+            return parsed.astimezone(STOCKHOLM)
+        a = parsed.replace(tzinfo=STOCKHOLM, fold=0)
+        b = parsed.replace(tzinfo=STOCKHOLM, fold=1)
         if a.utcoffset() != b.utcoffset():
             raise ValueError("ambiguous or nonexistent local time; supply an ISO 8601 offset")
         return a
@@ -209,7 +206,7 @@ def _run(args: argparse.Namespace) -> None:
         else:
             _places(places)
     elif args.command == "trips":
-        today = datetime.now(ZONE).date()
+        today = datetime.now(STOCKHOLM).date()
         when = (
             DepartAt(local_time(args.at, today))
             if args.at

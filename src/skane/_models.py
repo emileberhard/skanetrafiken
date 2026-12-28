@@ -1,19 +1,19 @@
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from pydantic.alias_generators import to_camel
 
 from skane._errors import UsageError
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
 
-JSON_NAMES = {
-    "origin": "from",
-    "destination": "to",
-    "scheduled_platform": "scheduledPlatform",
-    "delay_minutes": "delayMinutes",
-    "distance_meters": "distanceMeters",
-    "time_omitted": "timeOmitted",
-}
+STOCKHOLM = ZoneInfo("Europe/Stockholm")
+
+
+def _json_name(field: str) -> str:
+    return {"origin": "from", "destination": "to"}.get(field) or to_camel(field)
 
 
 def _json_value(value: object) -> JSONValue:
@@ -22,7 +22,7 @@ def _json_value(value: object) -> JSONValue:
     if isinstance(value, (list, tuple)):
         return [_json_value(item) for item in value]
     if isinstance(value, dict):
-        return {JSON_NAMES.get(key, key): _json_value(item) for key, item in value.items()}
+        return {_json_name(key): _json_value(item) for key, item in value.items()}
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     raise TypeError(f"Cannot serialize {type(value).__name__} as JSON")
@@ -31,7 +31,7 @@ def _json_value(value: object) -> JSONValue:
 @dataclass(frozen=True, slots=True)
 class _Serializable:
     def to_dict(self) -> dict[str, JSONValue]:
-        return {JSON_NAMES.get(key, key): _json_value(value) for key, value in asdict(self).items()}
+        return {_json_name(key): _json_value(value) for key, value in asdict(self).items()}
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False)
