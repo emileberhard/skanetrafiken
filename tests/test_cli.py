@@ -570,6 +570,35 @@ def test_stalled_requests_are_abandoned_before_they_reply(monkeypatch, cli_error
         assert not worker.is_alive()
 
 
+def test_a_rejected_place_does_not_wait_for_the_other_lookup(monkeypatch, cli_error):
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def stall(request, timeout):
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+        return ok(fixture("points.json"), request.full_url)
+
+    monkeypatch.setattr(_wire, "urlopen", stall)
+    error = cli_error("trips", "99,13", "Malmö C", code=2, kind="usage")
+    assert "Invalid coordinates" in error["message"]
+    assert not finished.is_set()
+    release.set()
+    assert started.wait(timeout=5)
+    assert finished.wait(timeout=5)
+
+
+def test_an_unexpected_failure_in_a_request_surfaces_as_itself(monkeypatch):
+    def broken(request, timeout):
+        raise LookupError("defect")
+
+    monkeypatch.setattr(_wire, "urlopen", broken)
+    with pytest.raises(LookupError, match="defect"):
+        skane.stops("Lund")
+
+
 @pytest.mark.parametrize(("option", "invalid"), [("--count", "three"), ("--at", "tomorrow")])
 def test_argument_errors_are_json_usage_errors(cli_error, option, invalid):
     error = cli_error("trips", "1", "2", option, invalid, code=2, kind="usage")

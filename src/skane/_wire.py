@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -11,7 +12,6 @@ from email.message import Message
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from importlib.metadata import version
-from queue import SimpleQueue
 from typing import Annotated
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -185,26 +185,25 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def in_background[T](work: Callable[[], T]) -> Future[T]:
+    future: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(work())
+        except BaseException as exc:  # noqa: BLE001
+            future.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
+
+
 def _fetch(request: Request, timeout: float) -> _Reply:
-    replies: SimpleQueue[_Reply | OSError | HTTPException] = SimpleQueue()
-    worker = threading.Thread(target=_deliver, args=(request, timeout, replies), daemon=True)
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        raise TimeoutError(f"no complete response within {timeout:.1f} seconds")
-    reply = replies.get_nowait()
-    if isinstance(reply, _Reply):
-        return reply
-    raise reply
-
-
-def _deliver(
-    request: Request, timeout: float, replies: SimpleQueue[_Reply | OSError | HTTPException]
-) -> None:
+    reply = in_background(lambda: _open(request, timeout))
     try:
-        replies.put(_open(request, timeout))
-    except (OSError, HTTPException) as exc:
-        replies.put(exc)
+        return reply.result(timeout)
+    except TimeoutError as exc:
+        raise TimeoutError(f"no complete response within {timeout:.1f} seconds") from exc
 
 
 def _open(request: Request, timeout: float) -> _Reply:

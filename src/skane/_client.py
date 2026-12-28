@@ -1,7 +1,6 @@
 import re
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -160,9 +159,9 @@ def trips(
     if count < 1:
         raise UsageError("count must be at least 1.")
     moment = when.time if when is not None else None
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_resolve, q, deadline) for q in (origin, destination)]
-        start, end = (future.result() for future in futures)
+    start_lookup = _wire.in_background(lambda: _resolve(origin, deadline))
+    end_lookup = _wire.in_background(lambda: _resolve(destination, deadline))
+    start, end = start_lookup.result(), end_lookup.result()
     arrive_by = isinstance(when, ArriveBy)
     params = {
         "fromPointId": start.wire_id,
