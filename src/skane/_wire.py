@@ -167,6 +167,10 @@ def _message(path: str, status: int, detail: ErrorDetail | None) -> str:
     )
 
 
+def new_deadline() -> float:
+    return time.monotonic() + DEADLINE_SECONDS
+
+
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:

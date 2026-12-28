@@ -1,5 +1,4 @@
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -46,7 +45,7 @@ def _location(lat: float, lon: float, name: str | None) -> _Endpoint:
 
 
 def stops(query: str) -> tuple[Place, ...]:
-    return _stops(query, time.monotonic() + _wire.DEADLINE_SECONDS)
+    return _stops(query, _wire.new_deadline())
 
 
 def _stops(query: str, deadline: float) -> tuple[Place, ...]:
@@ -136,7 +135,7 @@ def trips(
     line: str | None = None,
     count: int = 5,
 ) -> Trips:
-    deadline = time.monotonic() + _wire.DEADLINE_SECONDS
+    deadline = _wire.new_deadline()
     if count < 1:
         raise UsageError("count must be at least 1.")
     moment = when.time if when is not None else None
@@ -224,5 +223,5 @@ def _vehicle_stop(stop: _wire.TripStop) -> VehicleStop:
 
 
 def vehicle_trip(leg_id: str) -> VehicleTrip:
-    response = _wire.vehicle_trip(leg_id, time.monotonic() + _wire.DEADLINE_SECONDS)
+    response = _wire.vehicle_trip(leg_id, _wire.new_deadline())
     return VehicleTrip(tuple(_vehicle_stop(stop) for stop in response.stops))
