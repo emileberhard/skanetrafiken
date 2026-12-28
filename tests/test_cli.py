@@ -11,12 +11,14 @@ from email.message import Message
 from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
+from typing import get_args
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.response import addinfourl
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import BaseModel
 
 import skane
 from skane import _wire, cli
@@ -87,6 +89,78 @@ def bus_search(url):
     if urlparse(url).path.endswith("/Points"):
         return fixture("points.json")
     return fixture("journey-bus.json")
+
+
+UNUSED_FIELDS = {
+    "ErrorDetail": {"Parameters"},
+    "ErrorEnvelope": {"Api"},
+    "Journey": {"deviationTag", "id", "journeyKey", "sequenceNo", "transportMode"},
+    "Journeys": {
+        "api",
+        "id",
+        "refreshRateSeconds",
+        "time",
+        "tooLongWalkJourneys",
+        "usedSearchTime",
+    },
+    "Line": {
+        "color",
+        "gid",
+        "iconColor",
+        "lineNo",
+        "lineNoString",
+        "occupancySupport",
+        "operatorId",
+        "operatorName",
+        "outlineColor",
+        "runNo",
+        "subType",
+    },
+    "Link": {"operatingDayDate"},
+    "Notice": {"infoLinks", "prio"},
+    "Point": {"countryCode", "countyCode"},
+    "Points": {"api"},
+    "StopTime": {
+        "coordinate",
+        "passed",
+        "scheduledStopPointCoordinate",
+        "stopPointCoordinate",
+        "timePoint",
+    },
+    "Timing": {"observedTime", "timePoint"},
+    "TripStops": {"api", "refreshRateSeconds", "stopHash", "time"},
+}
+
+
+def nested_models(annotation):
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return [annotation]
+    return [model for inner in get_args(annotation) for model in nested_models(inner)]
+
+
+def unread_fields(model, value):
+    if isinstance(value, list):
+        return {field for item in value for field in unread_fields(model, item)}
+    known = {f.alias or name: f.annotation for name, f in model.model_fields.items()}
+    unread = {(model.__name__, name) for name in value.keys() - known.keys()}
+    for name in value.keys() & known.keys():
+        for inner in nested_models(known[name]):
+            if value[name] is not None:
+                unread |= unread_fields(inner, value[name])
+    return unread
+
+
+def test_every_recorded_field_is_read_or_deliberately_unused():
+    replies = {
+        "error": _wire.ErrorEnvelope,
+        "journey": _wire.Journeys,
+        "points": _wire.Points,
+        "route": _wire.TripStops,
+    }
+    found = set()
+    for path in FIXTURES.glob("*.json"):
+        found |= unread_fields(replies[path.stem.split("-")[0]], fixture(path.name))
+    assert found == {(model, name) for model, names in UNUSED_FIELDS.items() for name in names}
 
 
 def test_bus_json_contract(monkeypatch, run_cli):
