@@ -24,6 +24,10 @@ class UnresolvedPlaceError(UsageError):
         )
 
 
+class NoJourneysError(UsageError):
+    pass
+
+
 class UnavailableError(SkaneError):
     pass
 

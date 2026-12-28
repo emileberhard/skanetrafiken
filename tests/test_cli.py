@@ -293,6 +293,28 @@ def test_arrive_by_pages_backwards(monkeypatch, run_cli):
     ]
 
 
+def test_an_empty_later_page_keeps_the_trips_already_found(monkeypatch, run_cli, cli_error):
+    empty = {"Error": {"Code": "TPS4007", "Source": "Client", "Message": "No journeys found."}}
+    bus = fixture("journey-bus.json")
+
+    def page(request, timeout):
+        if parse_qs(urlparse(request.full_url).query).keys() & {"nextCursor", "prevCursor"}:
+            raise http_error(request.full_url, 400, json.dumps(empty).encode())
+        return ok(bus, request.full_url)
+
+    monkeypatch.setattr(_wire, "urlopen", page)
+    for option, at in (("--at", "2026-11-02 05:00"), ("--arrive-by", "2026-11-02 23:00")):
+        result = json.loads(run_cli(*BUS_TRIPS, option, at, "--count", "60", "--json"))
+        assert len(result["trips"]) == len(bus["journeys"])
+
+    def nothing(request, timeout):
+        raise http_error(request.full_url, 400, json.dumps(empty).encode())
+
+    monkeypatch.setattr(_wire, "urlopen", nothing)
+    error = cli_error(*BUS_TRIPS, code=2, kind="usage")
+    assert "No journeys found." in error["message"]
+
+
 def test_dst_and_bare_time_means_today():
     today = date(2026, 11, 2)
     assert cli.local_time("08:00", today).isoformat() == "2026-11-02T08:00:00+01:00"

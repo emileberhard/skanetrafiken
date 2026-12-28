@@ -1,5 +1,6 @@
 import re
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -7,7 +8,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from skane import _wire
-from skane._errors import UnresolvedPlaceError, UsageError
+from skane._errors import NoJourneysError, UnresolvedPlaceError, UsageError
 from skane._models import (
     ArriveBy,
     DepartAt,
@@ -23,6 +24,7 @@ from skane._models import (
 )
 
 ZONE = ZoneInfo("Europe/Stockholm")
+LATER_PAGES = 9
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +130,24 @@ def _leg(link: _wire.Link) -> Leg:
     )
 
 
+def _pages(
+    search: dict[str, str], cursor_name: Literal["nextCursor", "prevCursor"], deadline: float
+) -> Iterator[_wire.Journeys]:
+    page = _wire.journey(search, deadline)
+    yield page
+    used: set[str] = set()
+    while len(used) < LATER_PAGES:
+        cursor = page.prevCursor if cursor_name == "prevCursor" else page.nextCursor
+        if not cursor or cursor in used:
+            return
+        used.add(cursor)
+        try:
+            page = _wire.journey(search | {cursor_name: cursor}, deadline)
+        except NoJourneysError:
+            return
+        yield page
+
+
 def trips(
     origin: str | Place,
     destination: str | Place,
@@ -163,9 +183,7 @@ def trips(
         )
     found: list[Trip] = []
     seen: set[tuple[tuple[str | None, datetime], ...]] = set()
-    cursors: set[str] = set()
-    for _ in range(10):
-        page = _wire.journey(params, deadline)
+    for page in _pages(params, "prevCursor" if arrive_by else "nextCursor", deadline):
         for journey in page.journeys:
             links = journey.routeLinks
             transit = [link for link in links if link.line.type.lower() != "walk"]
@@ -184,11 +202,6 @@ def trips(
             found.append(Trip(departure, arrival, journey.noOfChanges, notices, legs))
         if len(found) >= count:
             break
-        cursor = page.prevCursor if arrive_by else page.nextCursor
-        if not cursor or cursor in cursors:
-            break
-        cursors.add(cursor)
-        params["prevCursor" if arrive_by else "nextCursor"] = cursor
     found.sort(key=lambda item: item.departure.timestamp())
     found = found[-count:] if arrive_by else found[:count]
     first = found[0] if found else None

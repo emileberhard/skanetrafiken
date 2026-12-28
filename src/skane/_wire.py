@@ -19,7 +19,13 @@ from urllib.request import Request, urlopen
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, StrictInt, ValidationError
 
-from skane._errors import InvalidResponseError, SkaneError, UnavailableError, UsageError
+from skane._errors import (
+    InvalidResponseError,
+    NoJourneysError,
+    SkaneError,
+    UnavailableError,
+    UsageError,
+)
 
 BASE = "https://www.skanetrafiken.se/gw-tps/api"
 VERSION = version("skane")
@@ -298,6 +304,12 @@ def _moved_endpoint(status: int, detail: ErrorDetail | None, message: str) -> Sk
     return None
 
 
+def _no_journeys(status: int, detail: ErrorDetail | None, message: str) -> SkaneError | None:
+    if detail is not None and detail.Code == "TPS4007":
+        return NoJourneysError(message)
+    return _moved_endpoint(status, detail, message)
+
+
 def _malformed_leg_id(status: int, detail: ErrorDetail | None, message: str) -> SkaneError | None:
     if (
         detail is not None
@@ -313,7 +325,7 @@ def points(query: str, deadline: float) -> list[Point]:
 
 
 def journey(params: dict[str, str], deadline: float) -> Journeys:
-    return _get("/v2/Journey", params, Journeys, deadline, _moved_endpoint)
+    return _get("/v2/Journey", params, Journeys, deadline, _no_journeys)
 
 
 def vehicle_trip(leg_id: str, deadline: float) -> TripStops:
