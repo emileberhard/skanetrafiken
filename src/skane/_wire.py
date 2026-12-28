@@ -2,7 +2,7 @@ import random
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -25,6 +25,7 @@ DEADLINE_SECONDS = 30
 ATTEMPTS = 3
 REQUEST_SECONDS = 12
 LONGEST_RETRY_AFTER_SECONDS = 10
+JOURNEY_PAGES = 10
 HEADERS = {
     "Search-Engine-Environment": "TjP",
     "Accept-Language": "sv-SE",
@@ -132,6 +133,25 @@ class ErrorDetail(BaseModel):
 
 class ErrorEnvelope(BaseModel):
     Error: ErrorDetail
+
+
+@dataclass(frozen=True, slots=True)
+class StopArea:
+    id: str
+
+
+@dataclass(frozen=True, slots=True)
+class Location:
+    lat: float
+    lon: float
+
+
+@dataclass(frozen=True, slots=True)
+class JourneySearch:
+    origin: StopArea | Location
+    destination: StopArea | Location
+    time: datetime | None
+    arrive_by: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,8 +332,40 @@ def points(query: str, deadline: float) -> list[Point]:
     return _get("/v2/Points", {"name": query}, Points, deadline, _moved_endpoint).points
 
 
-def journey(params: dict[str, str], deadline: float) -> Journeys:
-    return _get("/v2/Journey", params, Journeys, deadline, _moved_endpoint)
+def _journey_point(prefix: str, point: StopArea | Location) -> dict[str, str]:
+    match point:
+        case StopArea(id):
+            return {f"{prefix}PointId": id, f"{prefix}PointType": "STOP_AREA"}
+        case Location(lat, lon):
+            return {f"{prefix}PointId": f"{lat}#{lon}", f"{prefix}PointType": "LOCATION"}
+
+
+def _journey_time(time: datetime) -> str:
+    return time.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def journey_pages(search: JourneySearch, deadline: float) -> Iterator[list[Journey]]:
+    params = {
+        **_journey_point("from", search.origin),
+        **_journey_point("to", search.destination),
+        "arrival": str(search.arrive_by).lower(),
+        "priority": "SHORTEST_TIME",
+        "journeysAfter": "10",
+        "walkSpeed": "NORMAL",
+        "maxWalkDistance": "2000",
+        "allowWalkToOtherStop": "true",
+    }
+    if search.time is not None:
+        params["journeyDateTime"] = _journey_time(search.time)
+    cursors: set[str] = set()
+    for _ in range(JOURNEY_PAGES):
+        page = _get("/v2/Journey", params, Journeys, deadline, _moved_endpoint)
+        yield page.journeys
+        cursor = page.prevCursor if search.arrive_by else page.nextCursor
+        if not cursor or cursor in cursors:
+            return
+        cursors.add(cursor)
+        params["prevCursor" if search.arrive_by else "nextCursor"] = cursor
 
 
 def vehicle_trip(leg_id: str, deadline: float) -> TripStops:

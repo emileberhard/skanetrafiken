@@ -406,6 +406,24 @@ def test_deadline_covers_pagination_and_retry(monkeypatch, cli_error):
     assert elapsed == 30
 
 
+def test_repeated_autumn_hour_keeps_its_two_passes_apart(monkeypatch):
+    raw = fixture("journey-bus.json")
+    first, second = raw["journeys"]
+    for journey, hour in ((first, "00"), (second, "01")):
+        link = journey["routeLinks"][0]
+        link["id"] = None
+        link["from"]["time"] = f"2026-10-25T{hour}:40:00Z"
+        link["to"]["time"] = f"2026-10-25T{hour}:55:00Z"
+    respond(monkeypatch, raw)
+    departures = []
+    for fold in (0, 1):
+        when = datetime(2026, 10, 25, 2, 30, tzinfo=ZoneInfo("Europe/Stockholm"), fold=fold)
+        result = skane.trips(*BUS_TRIPS[1:], skane.DepartAt(when), count=2)
+        departures.append([trip.departure.isoformat() for trip in result.trips])
+    summer, winter = "2026-10-25T02:40:00+02:00", "2026-10-25T02:40:00+01:00"
+    assert departures == [[summer, winter], [winter]]
+
+
 def test_past_explicit_departure_and_aware_input(monkeypatch):
     respond(monkeypatch, fixture("journey-realtime.json"))
     when = skane.DepartAt(datetime(2026, 11, 2, 3, 0, tzinfo=ZoneInfo("Europe/Stockholm")))
