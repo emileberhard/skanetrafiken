@@ -1,30 +1,38 @@
 # skane
 
-A public Python library and CLI for Skånetrafiken journey planning. Never commit credentials, personal data, private infrastructure or private paths. The library owns behavior; the CLI and agent skill are entry points.
+A public Python library and CLI for Skånetrafiken journey planning. Never commit credentials, personal data, private infrastructure or private paths. Read the [architecture record](docs/architecture.md) before changing a boundary or relying on an upstream field. `CLAUDE.md` is a symlink to this file.
 
-| Path | Owner |
+| Path | Owns |
 | --- | --- |
-| `src/skane/_wire.py` | HTTP, retries and upstream wire validation |
+| `src/skane/_wire.py` | everything Skånetrafiken's API defines: requests, paging, response models and errors; also the time budget and retries |
 | `src/skane/_client.py` | place resolution, journey filtering and translation into public models |
-| `src/skane/_models.py` | immutable public models and their JSON serialization |
-| `src/skane/cli.py` | argument parsing, terminal output, and the one table of error kinds and exit codes |
-| `tests/test_cli.py` | offline library and CLI tests, with both matching and excluded journeys in the same filter test |
-| `tests/fixtures` | sanitized public timetable responses; tests never access the network |
-| `skills/skanetrafiken` | agent entry point |
-| `.github/workflows` | CI and release |
+| `src/skane/_models.py` | immutable public models, their JSON form and the Stockholm time zone |
+| `src/skane/cli.py` | arguments, terminal output, and the one table of error kinds, meanings and exit codes, which also writes the help text |
+| `tests/fixtures` | sanitized public responses; tests never access the network |
+| `skills/skanetrafiken` | the skill agents use skane through |
 
-## API and invariants
+## Invariants
 
-The unauthenticated base is `https://www.skanetrafiken.se/gw-tps/api`; send `Search-Engine-Environment: TjP`, `Accept-Language: sv-SE` and an honest versioned User-Agent. `/v2/Points` finds stops, addresses and POIs. `/v2/Journey` accepts stop area IDs or `lat#lon` with type `LOCATION` and pages via `nextCursor` or `prevCursor`. `/v3/RouteLink/<encoded id>` returns a vehicle's stops. No keyless departure board is known.
+- The library owns behavior; the CLI and the skill are entry points.
+- The Python API and `--json` output are consumer contracts. Public fields become camelCase in JSON, except `origin` and `destination`, which are `from` and `to`.
+- A missing delay is unknown and stays null; zero means on time. A trip's `departure` and `arrival` fall back to scheduled times.
+- Never pick a place by a fuzzy match.
+- Addresses and POIs have the public id `lat,lon`, which every command accepts back. A top-level `from` or `to` name is null when the input was coordinates, or a stop id that no returned trip names.
+- `--line` keeps a trip only when every transit leg matches.
+- Compare times in UTC. Python ignores the offset between two times in the same zone, which mixes up the hour that repeats in autumn.
+- With `--json`, every `SkaneError` prints as JSON on stdout, argument errors included. The CLI looks for `--json` in argv because a parse error has no namespace yet.
+- Lookups run concurrently; pages are sequential because each needs the previous cursor.
+- A filter test holds matching and excluded journeys together.
 
-Never fuzzy-select a place. Resolve both names concurrently. Preserve an absent realtime deviation as unknown; explicit zero is zero. Scheduled UTC times plus deviation yield expected times; output Europe/Stockholm offsets. Journey and route-link endpoints can expose different realtime information; on 2026-11-02 at 07:15, journeys between Lund and Malmö carried departure realtime for 0 of 10 legs and RouteLink for 7. Don't enrich journeys with leg lookups; the skill sends callers to `leg` instead. A RouteLink arrival or departure carries `passed`: true once the vehicle was observed there, false while it reports realtime but has not got there, absent without realtime (2,904 timings recorded on 2026-11-17 showed no other combination). The deviation at a stop ahead is the delay the vehicle had at the last stop it passed, so the expected time of a vehicle held up between stops falls into the past while `passed` stays false; on 2026-11-17 a 171 scheduled 09:44 from Malmö Kungsgatan was expected 09:46 and left at 09:47, unpassed for the ninety seconds between. `leg` exposes `passed` on each timing so a caller never infers a departure from the clock. A line filter retains trips only when every transit leg matches. Addresses and POIs use `lat,lon` as their reusable public identifier everywhere, including `trips` output; only the journey request encodes it as `lat#lon`. The top-level `from`/`to` name is null when the input was coordinates, or a stop ID that no returned trip names.
+## Commands
 
-`trips --json` is a consumer contract: top-level `from`, `to`, `trips`; each trip has `departure`, `arrival`, `changes`, `notices` (the journey's `deviationTags` texts), `legs`. Legs expose `id`, `mode`, `name`, `line`, `towards`, `cancelled`, `notices`, `distanceMeters`, and `from`/`to` with `id`, `name`, `platform`, `scheduledPlatform`, `scheduled`, `expected`, `delayMinutes`, `timeOmitted`. Unknown realtime is null; trip departure/arrival fall back to scheduled. The API marks cancellation only with `canceled: true`, on a journey leg when the requested section is cancelled and on a RouteLink stop's arrival or departure, and omits it otherwise (recorded for train 1753 on 2026-11-02, whose Ystad–Simrishamn section was cancelled while Malmö–Ystad ran), so absence decodes as not cancelled. Public models serialize to this same representation; JSON names use an explicit mapping. `stops --json` prints `{"places": [...]}`. With `--json`, every `SkaneError`, argument errors included, prints `{"error": {"kind", "message"}}` to stdout, plus `candidates` for `unresolved_place`; the CLI's failure table owns kinds, exit codes and the help text that lists them. The CLI detects `--json` in argv because a parse error has no namespace yet.
+| Command | Does |
+| --- | --- |
+| `just check` | locked sync, Ruff, ty and pytest; CI runs it on Python 3.12–3.15 |
+| `just build` | builds both distributions and runs the wheel in an isolated environment; CI and the release run it |
 
-The public planner API avoids a keyed server but is undocumented and can change. The wire boundary owns its validation and errors. Recorded public fixtures guard parsing but cannot see upstream drift, so fields the API always sends are required and a rename fails loudly; optional fields default only to what their observed absence means. Once consumers use the JSON and Python contracts, changing field semantics or model shapes is expensive. Independent lookups run concurrently; pages are sequential because each needs the prior cursor.
+## Release
 
-Each public operation owns one monotonic 30-second budget shared by lookups, pages and retries. Request and retry waits use the remaining budget. urllib's timeout bounds single socket operations but not DNS or a slowly dripping body, so each attempt runs in a daemon thread that the caller abandons at the attempt's wall-clock limit; an abandoned GET may finish unseen in the background. A bare `HH:MM` is today in Stockholm, including past times; ambiguous or nonexistent local times require an offset.
+Push an annotated `MAJOR.MINOR.PATCH` tag on main, newer than every other version tag. Its message becomes the release notes. The workflow waits for main's CI on that commit, builds with the tag as version, and then publishes the GitHub release and the PyPI package independently. Recover with a higher patch tag; never overwrite a release.
 
-## Commands and release
-
-`just check` runs locked sync, Ruff, ty and pytest. `just build` builds both distributions and runs the built wheel in an isolated environment. CI runs `just check` on Python 3.12–3.15 and `just build` once; the release runs `just build` on the tagged version. Plain annotated `MAJOR.MINOR.PATCH` tags on main, newer than other version tags and with passing main CI, build versioned wheel and sdist, check that the wheel reports the tag as its version, then publish a GitHub release with tag notes and, independently, publish with attestations to PyPI through OIDC in the `pypi` environment. PyPI needs an account with a trusted publisher for `skane`; until one exists that job alone fails, rerunning it publishes the same files, and the install commands point at the repository. Invalid tags fail. Recover by issuing a new higher patch tag; never overwrite a release.
+PyPI needs an account with a trusted publisher for `skane` and the `pypi` environment. Until one exists that job alone fails, rerunning it within 30 days publishes the same files, and the install commands in the README and the skill point at the repository.
