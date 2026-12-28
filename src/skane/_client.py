@@ -1,5 +1,6 @@
 import re
 import time
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -46,6 +47,17 @@ def _location(lat: float, lon: float, name: str | None) -> _Endpoint:
     return _Endpoint(_coordinates(lat, lon), name, f"{lat}#{lon}", "LOCATION")
 
 
+def _text(value: str, name: str) -> str:
+    text = unicodedata.normalize("NFC", value).strip()
+    if not text:
+        raise UsageError(f"{name} must not be empty.")
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise UsageError(f"{name} {value!r} is not valid Unicode text.") from None
+    return text
+
+
 def stops(query: str) -> tuple[Place, ...]:
     return _stops(query, time.monotonic() + _wire.DEADLINE_SECONDS)
 
@@ -60,7 +72,7 @@ def _stops(query: str, deadline: float) -> tuple[Place, ...]:
             p.lat,
             p.lon,
         )
-        for p in _wire.points(query, deadline)
+        for p in _wire.points(_text(query, "Place"), deadline)
     )
 
 
@@ -69,9 +81,10 @@ def _resolve(query: str | Place, deadline: float) -> _Endpoint:
         if query.type == "STOP_AREA":
             return _stop_area(query.id, query.name)
         return _location(query.lat, query.lon, query.name)
+    query = _text(query, "Place")
     if re.fullmatch(r"\d+", query):
         return _stop_area(query, None)
-    match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*", query)
+    match = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", query)
     if match:
         lat, lon = map(float, match.groups())
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -158,6 +171,8 @@ def trips(
     deadline = time.monotonic() + _wire.DEADLINE_SECONDS
     if count < 1:
         raise UsageError("count must be at least 1.")
+    if line is not None:
+        line = _text(line, "line")
     moment = when.time if when is not None else None
     start_lookup = _wire.in_background(lambda: _resolve(origin, deadline))
     end_lookup = _wire.in_background(lambda: _resolve(destination, deadline))
@@ -186,7 +201,7 @@ def trips(
         for journey in page.journeys:
             links = journey.routeLinks
             transit = [link for link in links if link.line.type.lower() != "walk"]
-            if line and (not transit or any(link.line.no != line for link in transit)):
+            if line is not None and (not transit or any(link.line.no != line for link in transit)):
                 continue
             legs = tuple(_leg(link) for link in links)
             departure = legs[0].origin.expected or legs[0].origin.scheduled
@@ -236,5 +251,7 @@ def _vehicle_stop(stop: _wire.TripStop) -> VehicleStop:
 
 
 def vehicle_trip(leg_id: str) -> VehicleTrip:
-    response = _wire.vehicle_trip(leg_id, time.monotonic() + _wire.DEADLINE_SECONDS)
+    response = _wire.vehicle_trip(
+        _text(leg_id, "Leg id"), time.monotonic() + _wire.DEADLINE_SECONDS
+    )
     return VehicleTrip(tuple(_vehicle_stop(stop) for stop in response.stops))

@@ -1,10 +1,12 @@
 import argparse
+import io
+import itertools
 import json
 import os
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
 from typing import Never
 from zoneinfo import ZoneInfo
 
@@ -110,7 +112,7 @@ def parser() -> Parser:
 def local_time(value: str, today: date) -> datetime:
     try:
         if re.fullmatch(r"\d{2}:\d{2}", value):
-            parsed = datetime.combine(today, time.fromisoformat(value))
+            parsed = datetime.fromisoformat(f"{today} {value}")
         elif not re.fullmatch(
             r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?", value
         ):
@@ -118,7 +120,7 @@ def local_time(value: str, today: date) -> datetime:
         else:
             parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is not None:
-            return parsed.astimezone(ZONE)
+            return parsed
         a = parsed.replace(tzinfo=ZONE, fold=0)
         b = parsed.replace(tzinfo=ZONE, fold=1)
         if a.utcoffset() != b.utcoffset():
@@ -212,9 +214,9 @@ def _run(args: argparse.Namespace) -> None:
         today = datetime.now(ZONE).date()
         when = (
             DepartAt(local_time(args.at, today))
-            if args.at
+            if args.at is not None
             else ArriveBy(local_time(args.arrive_by, today))
-            if args.arrive_by
+            if args.arrive_by is not None
             else None
         )
         journeys = trips(args.origin, args.destination, when, line=args.line, count=args.count)
@@ -230,12 +232,19 @@ def _run(args: argparse.Namespace) -> None:
             _leg(vehicle)
 
 
+def wants_json(arguments: list[str]) -> bool:
+    options = itertools.takewhile(lambda argument: argument != "--", arguments)
+    return any(len(option) > 2 and "--json".startswith(option) for option in options)
+
+
 def main() -> None:
-    wants_json = "--json" in sys.argv[1:]
+    as_json = wants_json(sys.argv[1:])
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8" if as_json else None, errors="replace")
     try:
         _run(parser().parse_args())
     except SkaneError as exc:
-        _report_error(exc, wants_json)
+        _report_error(exc, as_json)
 
 
 if __name__ == "__main__":

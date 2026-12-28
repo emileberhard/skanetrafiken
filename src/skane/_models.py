@@ -1,6 +1,6 @@
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from skane._errors import UsageError
 
@@ -139,3 +139,7 @@ class ArriveBy:
 def _require_aware(value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise UsageError("Journey time must include a timezone.")
+    try:
+        value.astimezone(UTC)
+    except OverflowError:
+        raise UsageError(f"Journey time {value} is out of range.") from None

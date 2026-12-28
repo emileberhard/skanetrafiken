@@ -1,8 +1,11 @@
 import gzip
 import io
+import itertools
 import json
+import random
 import sys
 import threading
+import unicodedata
 from datetime import UTC, date, datetime
 from email.message import Message
 from http.client import IncompleteRead
@@ -326,6 +329,18 @@ def test_dst_and_bare_time_means_today():
         cli.local_time("2026-03-29 02:30", today)
 
 
+def test_bare_and_dated_times_mean_the_same():
+    def meaning(value):
+        try:
+            return cli.local_time(value, date(2026, 11, 2))
+        except skane.UsageError:
+            return None
+
+    for hour, minute in itertools.product(range(30), (0, 30, 59, 60)):
+        bare = f"{hour:02}:{minute:02}"
+        assert meaning(bare) == meaning(f"2026-11-02 {bare}"), bare
+
+
 def test_walk_distance_and_train_mode(monkeypatch, run_cli):
     raw = fixture("journey-walk.json")
     respond(monkeypatch, raw)
@@ -597,6 +612,80 @@ def test_an_unexpected_failure_in_a_request_surfaces_as_itself(monkeypatch):
     monkeypatch.setattr(_wire, "urlopen", broken)
     with pytest.raises(LookupError, match="defect"):
         skane.stops("Lund")
+
+
+PIECES = ["", " ", "Lund C", "o\u0308", "\udcf6", "1", "55.6,13.0", "99,13", "0001-01-01 00:00"]
+PIECES += ["9999-12-31T23:59-05:00", "9999-12-31 23:59", "24:00", "¤|/..", "--js", "--", "171"]
+
+
+def test_no_input_crashes_and_every_json_failure_is_json(monkeypatch, capsys):
+    def answer(url):
+        return fixture("route-realtime.json") if "/RouteLink/" in url else bus_search(url)
+
+    respond(monkeypatch, answer)
+    pick = random.Random(1)
+    commands = [
+        lambda: ["stops", pick.choice(PIECES)],
+        lambda: ["leg", pick.choice(PIECES)],
+        lambda: ["trips", pick.choice(PIECES), pick.choice(PIECES)],
+        lambda: ["trips", "1", "2", pick.choice(["--at", "--arrive-by"]), pick.choice(PIECES)],
+        lambda: ["trips", "1", "2", "--line", pick.choice(PIECES)],
+    ]
+    for _ in range(300):
+        args = [*pick.choice(commands)(), *pick.choice([[], ["--json"], ["--js"], ["--", "x"]])]
+        monkeypatch.setattr(sys, "argv", ["skane", *args])
+        code = 0
+        try:
+            cli.main()
+        except SystemExit as exited:
+            code = exited.code
+        assert code in {0, 2}, args
+        out = capsys.readouterr().out
+        if cli.wants_json(args):
+            json.loads(out)
+        else:
+            assert code == 0 or not out, args
+
+
+def test_an_empty_value_is_never_an_absent_option(monkeypatch, cli_error):
+    respond(monkeypatch, bus_search)
+    for option in ("--at", "--arrive-by", "--line"):
+        cli_error(*BUS_TRIPS, option, "", code=2, kind="usage")
+    cli_error("leg", "", code=2, kind="usage")
+
+
+def test_place_names_match_however_they_are_typed(monkeypatch):
+    raw = fixture("points.json")
+    names = [p["name"] for p in raw["points"] if "ö" in p["name"].casefold()]
+    assert names
+    requested = []
+
+    def answer(url):
+        if urlparse(url).path.endswith("/Points"):
+            requested.append(parse_qs(urlparse(url).query)["name"][0])
+            return raw
+        return fixture("journey-bus.json")
+
+    respond(monkeypatch, answer)
+    for name in names:
+        assert skane.trips(f" {unicodedata.normalize('NFD', name)} ", "1").origin.name == name
+        assert requested.pop() == name
+
+
+def test_output_survives_a_legacy_encoding(monkeypatch):
+    respond(monkeypatch, bus_search)
+    for arguments in ([], ["--json"]):
+        raw = io.BytesIO()
+        monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+        monkeypatch.setattr(
+            sys, "argv", ["skane", *BUS_TRIPS, "--at", "2026-11-02 05:00", *arguments]
+        )
+        cli.main()
+        sys.stdout.flush()
+        if arguments:
+            assert json.loads(raw.getvalue())["to"]["name"] == "Malmö Kungsgatan"
+        else:
+            assert "Malmö Kungsgatan" in raw.getvalue().decode("cp1252")
 
 
 @pytest.mark.parametrize(("option", "invalid"), [("--count", "three"), ("--at", "tomorrow")])
