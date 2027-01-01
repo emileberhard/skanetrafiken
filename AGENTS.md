@@ -1,6 +1,6 @@
 # skane
 
-A public Python library and CLI for Skånetrafiken journey planning. Never commit credentials, personal data, private infrastructure or private paths. Read the [architecture record](docs/architecture.md) before changing a boundary or relying on an upstream field. `CLAUDE.md` is a symlink to this file.
+A public Python library and CLI for Skånetrafiken journey planning. Never commit credentials, personal data, private infrastructure or private paths. Read the [architecture record](docs/architecture.md) before changing a boundary or relying on an upstream field.
 
 | Path | Owns |
 | --- | --- |
